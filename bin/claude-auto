@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+set -u
+
+# Usage: claude-auto [all your normal claude args]
+# Example: claude-auto
+#          claude-auto --continue
+
+if ! command -v script >/dev/null 2>&1; then
+  echo "Missing 'script' utility. Install util-linux and try again." >&2
+  exit 1
+fi
+
+extract_wait_seconds() {
+  local file_path="$1"
+  local clean_text
+  local parsed_seconds
+
+  clean_text="$(tr '[:upper:]' '[:lower:]' < "$file_path" | tr ',;:()[]' '       ')"
+
+  parsed_seconds="$(echo "$clean_text" | awk '
+    {
+      for (i = 1; i <= NF; i++) {
+        if ($i ~ /^[0-9]+$/ && (i + 1) <= NF) {
+          unit = $(i + 1)
+          if (unit ~ /^h$|^hr$|^hrs$|^hour$|^hours$/) {
+            total += $i * 3600
+          } else if (unit ~ /^m$|^min$|^mins$|^minute$|^minutes$/) {
+            total += $i * 60
+          } else if (unit ~ /^s$|^sec$|^secs$|^second$|^seconds$/) {
+            total += $i
+          }
+        } else if ($i ~ /^[0-9]+h$/) {
+          value = $i
+          sub(/h$/, "", value)
+          total += value * 3600
+        } else if ($i ~ /^[0-9]+m$/) {
+          value = $i
+          sub(/m$/, "", value)
+          total += value * 60
+        } else if ($i ~ /^[0-9]+s$/) {
+          value = $i
+          sub(/s$/, "", value)
+          total += value
+        }
+      }
+    }
+    END {
+      print total + 0
+    }
+  ')"
+
+  if [ -n "$parsed_seconds" ] && [ "$parsed_seconds" -gt 0 ]; then
+    # Add a small safety buffer so retry happens after reset propagates.
+    echo $((parsed_seconds + 20))
+    return
+  fi
+
+  # Fallback when no duration can be parsed.
+  echo 960
+}
+
+retrying=0
+
+while true; do
+  LOG_FILE="$(mktemp)"
+
+  if [ "$retrying" -eq 1 ]; then
+    CMD=(claude -c)
+  else
+    CMD=(claude "$@")
+  fi
+
+  CMD_STR="$(printf '%q ' "${CMD[@]}")"
+  script -q -e -c "$CMD_STR" "$LOG_FILE"
+  EXIT_CODE=$?
+
+  # Success -> done
+  if [ "$EXIT_CODE" -eq 0 ]; then
+    rm -f "$LOG_FILE"
+    exit 0
+  fi
+
+  # If rate limited, wait and retry
+  if grep -qiE "rate limit|too many requests|try again" "$LOG_FILE"; then
+    retrying=1
+    wait_seconds="$(extract_wait_seconds "$LOG_FILE")"
+    rm -f "$LOG_FILE"
+    echo "Rate limit hit. Waiting ${wait_seconds} seconds, then retrying..."
+    sleep "$wait_seconds"
+    continue
+  fi
+
+  # Any other error -> stop
+  rm -f "$LOG_FILE"
+  exit "$EXIT_CODE"
+done
